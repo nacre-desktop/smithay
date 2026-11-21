@@ -14,7 +14,8 @@
 //! - Current and last known geometry for moved elements (includes z-index changes)
 //! - Last known geometry for elements no longer present
 //!
-//! Elements fully occluded by opaque regions as defined by elements higher in the stack are skipped.
+//! Elements fully occluded by opaque regions as defined by elements higher in the stack are skipped,
+//! and damage hidden behind those opaque regions is dropped (unless a framebuffer effect is present).
 //! The actual action taken by the damage tracker can be inspected from the returned [`RenderElementStates`].
 //!
 //! You can initialize it with a static output by using [`OutputDamageTracker::new`] or
@@ -498,6 +499,10 @@ impl OutputDamageTracker {
         // we have to take the element damage to be able to move it around
         let mut element_damage = std::mem::take(&mut self.element_damage);
 
+        // A framebuffer effect may sample content hidden below opaque regions above it,
+        // so only drop hidden damage while there is none.
+        let drop_hidden_damage = !elements.iter().any(|e| e.is_framebuffer_effect());
+
         let mut element_visible_area_workhouse = std::mem::take(&mut self.element_visible_area_workhouse);
         let mut render_element_z_index = 0;
         for element in elements.iter() {
@@ -579,6 +584,19 @@ impl OutputDamageTracker {
                     })
                     .filter_map(|geo| geo.intersection(output_geo));
                 self.damage.extend(element_output_damage);
+            }
+
+            // `self.opaque_regions` holds only elements above this one: damage behind them
+            // does not change the output, and redrawing it would redraw those elements too.
+            let damage_start = *self.element_damage_index.last().unwrap();
+            if drop_hidden_damage && !self.opaque_regions.is_empty() && self.damage.len() > damage_start {
+                element_damage.clear();
+                element_damage.extend(self.damage.drain(damage_start..));
+                element_damage = Rectangle::subtract_rects_many_in_place(
+                    element_damage,
+                    self.opaque_regions.iter().copied(),
+                );
+                self.damage.append(&mut element_damage);
             }
 
             let element_opaque_regions_start_index = self.opaque_regions.len();
@@ -967,6 +985,290 @@ impl OutputDamageTracker {
                 // thus clean our old states before returning
                 self.last_state = Default::default();
                 Err(Error::Rendering(err))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use super::*;
+    use crate::backend::renderer::{
+        test::{DummyError, DummyFrame, DummyFramebuffer, DummyRenderer},
+        utils::OpaqueRegions,
+    };
+
+    type Rect = Rectangle<i32, Physical>;
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    /// Software stand-in for the framebuffers: a pixel holds a hash of what was drawn over it.
+    struct Model {
+        size: Size<i32, Physical>,
+        bufs: Vec<Vec<u64>>,
+        target: usize,
+        drawn: HashMap<u64, usize>,
+    }
+
+    fn model(w: i32, h: i32, bufs: usize) -> Rc<RefCell<Model>> {
+        Rc::new(RefCell::new(Model {
+            size: (w, h).into(),
+            bufs: vec![vec![0; (w * h) as usize]; bufs],
+            target: 0,
+            drawn: HashMap::new(),
+        }))
+    }
+
+    /// Pixels inside `solid` are opaque content; `opaque` is the declared opaque region,
+    /// a subset of `solid` that a client may change without a new commit.
+    #[derive(Clone)]
+    struct Quad {
+        model: Rc<RefCell<Model>>,
+        id: Id,
+        tag: u64,
+        rev: u64,
+        commit: CommitCounter,
+        geo: Rect,
+        solid: Vec<Rect>,
+        opaque: Vec<Rect>,
+        effect: bool,
+    }
+
+    impl Quad {
+        fn new(model: &Rc<RefCell<Model>>, tag: u64, geo: Rect, solid: bool) -> Self {
+            let all = if solid {
+                vec![Rectangle::from_size(geo.size)]
+            } else {
+                vec![]
+            };
+            Quad {
+                model: model.clone(),
+                id: Id::new(),
+                tag,
+                rev: 0,
+                commit: CommitCounter::default(),
+                geo,
+                solid: all.clone(),
+                opaque: all,
+                effect: false,
+            }
+        }
+
+        fn change(&mut self) {
+            self.rev += 1;
+            self.commit.increment();
+        }
+
+        fn paint(&self, pixel: &mut u64, x: i32, y: i32) {
+            let value = (self.tag << 32) | self.rev;
+            if self.solid.iter().any(|r| r.contains((x, y))) {
+                *pixel = value;
+            } else {
+                *pixel = pixel.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ value;
+            }
+        }
+    }
+
+    impl Element for Quad {
+        fn id(&self) -> &Id {
+            &self.id
+        }
+
+        fn current_commit(&self) -> CommitCounter {
+            self.commit
+        }
+
+        fn src(&self) -> Rectangle<f64, BufferCoords> {
+            Rectangle::from_size((self.geo.size.w as f64, self.geo.size.h as f64).into())
+        }
+
+        fn geometry(&self, _scale: Scale<f64>) -> Rect {
+            self.geo
+        }
+
+        fn opaque_regions(&self, _scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+            OpaqueRegions::from_slice(&self.opaque)
+        }
+
+        fn is_framebuffer_effect(&self) -> bool {
+            self.effect
+        }
+    }
+
+    impl RenderElement<DummyRenderer> for Quad {
+        fn draw(
+            &self,
+            _frame: &mut DummyFrame,
+            _src: Rectangle<f64, BufferCoords>,
+            dst: Rect,
+            damage: &[Rect],
+            _opaque_regions: &[Rect],
+            _cache: Option<&UserDataMap>,
+        ) -> Result<(), DummyError> {
+            let mut model = self.model.borrow_mut();
+            let (size, target) = (model.size, model.target);
+            let mut drawn = 0;
+            for d in damage {
+                for y in d.loc.y..d.loc.y + d.size.h {
+                    for x in d.loc.x..d.loc.x + d.size.w {
+                        let (ox, oy) = (dst.loc.x + x, dst.loc.y + y);
+                        if (0..size.w).contains(&ox) && (0..size.h).contains(&oy) {
+                            self.paint(&mut model.bufs[target][(oy * size.w + ox) as usize], x, y);
+                            drawn += 1;
+                        }
+                    }
+                }
+            }
+            *model.drawn.entry(self.tag).or_default() += drawn;
+            Ok(())
+        }
+
+        fn capture_framebuffer(
+            &self,
+            _frame: &mut DummyFrame,
+            _src: Rectangle<f64, BufferCoords>,
+            _dst: Rect,
+            _cache: &UserDataMap,
+        ) -> Result<(), DummyError> {
+            Ok(())
+        }
+    }
+
+    fn composite(size: Size<i32, Physical>, elements: &[Quad]) -> Vec<u64> {
+        let mut buf = vec![0; (size.w * size.h) as usize];
+        for e in elements.iter().rev() {
+            for y in 0..e.geo.size.h {
+                for x in 0..e.geo.size.w {
+                    let (ox, oy) = (e.geo.loc.x + x, e.geo.loc.y + y);
+                    if (0..size.w).contains(&ox) && (0..size.h).contains(&oy) {
+                        e.paint(&mut buf[(oy * size.w + ox) as usize], x, y);
+                    }
+                }
+            }
+        }
+        buf
+    }
+
+    /// Renders frame `n` into buffer `n % bufs` (age `bufs` once every buffer was used), checks
+    /// it against a full composite and returns the pixels drawn per element tag.
+    fn render(
+        tracker: &mut OutputDamageTracker,
+        model: &Rc<RefCell<Model>>,
+        n: usize,
+        elements: &[Quad],
+    ) -> HashMap<u64, usize> {
+        let bufs = model.borrow().bufs.len();
+        {
+            let mut m = model.borrow_mut();
+            m.target = n % bufs;
+            m.drawn.clear();
+        }
+        let age = if n >= bufs { bufs } else { 0 };
+        tracker
+            .render_output(&mut DummyRenderer, &mut DummyFramebuffer, age, elements, [0.0; 4])
+            .unwrap();
+        let m = model.borrow();
+        assert!(
+            m.bufs[m.target] == composite(m.size, elements),
+            "frame {n} (buffer age {age}) differs from a full composite"
+        );
+        m.drawn.clone()
+    }
+
+    #[test]
+    fn video_wallpaper_frame_skips_opaque_windows() {
+        // A 3440x1440 output with two tiled windows and 6 px gaps over a playing video wallpaper.
+        let (w, h) = (3440, 1440);
+        let model = model(w, h, 2);
+        let mut wallpaper = Quad::new(&model, 1, rect(0, 0, w, h), true);
+        let left = Quad::new(&model, 2, rect(6, 6, 1711, 1428), true);
+        let right = Quad::new(&model, 3, rect(1723, 6, 1711, 1428), true);
+        let mut tracker = OutputDamageTracker::new((w, h), 1.0, Transform::Normal);
+        let mut drawn = HashMap::new();
+        for n in 0..3 {
+            wallpaper.change();
+            drawn = render(
+                &mut tracker,
+                &model,
+                n,
+                &[left.clone(), right.clone(), wallpaper.clone()],
+            );
+        }
+        // Before hidden damage was dropped, both windows were redrawn: 4,886,616 more pixels.
+        assert_eq!(
+            drawn.get(&2).copied().unwrap_or(0) + drawn.get(&3).copied().unwrap_or(0),
+            0,
+            "pixels drawn per element: {drawn:?}"
+        );
+        assert_eq!(drawn[&1], (w * h - 2 * 1711 * 1428) as usize);
+    }
+
+    #[test]
+    fn hidden_damage_keeps_frames_exact_while_windows_change() {
+        for bufs in 1..=3 {
+            let model = model(48, 32, bufs);
+            let mut wallpaper = Quad::new(&model, 1, rect(0, 0, 48, 32), true);
+            let mut a = Quad::new(&model, 2, rect(4, 4, 18, 20), true);
+            // Left half opaque content (declared), right half translucent.
+            let mut b = Quad::new(&model, 3, rect(26, 4, 18, 20), false);
+            b.solid = vec![rect(0, 0, 9, 20)];
+            b.opaque = b.solid.clone();
+            let ring = Quad::new(&model, 4, rect(3, 3, 20, 22), false);
+            let mut tracker = OutputDamageTracker::new((48, 32), 1.0, Transform::Normal);
+            for n in 0..14 {
+                wallpaper.change();
+                match n {
+                    3 => a.geo.loc = (6, 6).into(),
+                    5 => b.opaque.clear(),
+                    7 => b.opaque = b.solid.clone(),
+                    8 => {
+                        b.change();
+                        b.solid = vec![rect(0, 0, 18, 20)];
+                        b.opaque = b.solid.clone();
+                    }
+                    10 => b.opaque = vec![rect(0, 0, 18, 10)],
+                    _ => {}
+                }
+                let mut elements = vec![ring.clone()];
+                if !(9..=10).contains(&n) {
+                    elements.push(a.clone());
+                }
+                elements.extend([b.clone(), wallpaper.clone()]);
+                render(&mut tracker, &model, n, &elements);
+            }
+        }
+    }
+
+    #[test]
+    fn framebuffer_effect_keeps_hidden_damage() {
+        let model = model(48, 32, 2);
+        let mut wallpaper = Quad::new(&model, 1, rect(0, 0, 48, 32), true);
+        let window = Quad::new(&model, 2, rect(8, 8, 24, 16), true);
+        let mut blur = Quad::new(&model, 3, rect(4, 4, 40, 24), false);
+        blur.effect = true;
+        let mut tracker = OutputDamageTracker::new((48, 32), 1.0, Transform::Normal);
+        for n in 0..8 {
+            wallpaper.change();
+            let with_blur = (3..5).contains(&n);
+            let elements = if with_blur {
+                vec![window.clone(), blur.clone(), wallpaper.clone()]
+            } else {
+                vec![window.clone(), wallpaper.clone()]
+            };
+            let window_drawn = render(&mut tracker, &model, n, &elements)
+                .get(&2)
+                .copied()
+                .unwrap_or(0);
+            match n {
+                // The blur may sample the wallpaper behind the window, so that damage stays.
+                3..=5 => assert_eq!(window_drawn, 24 * 16, "frame {n}"),
+                // Frame 6 still carries frame 5's damage (the blur leaving) through buffer age 2.
+                7 => assert_eq!(window_drawn, 0, "frame {n}"),
+                _ => {}
             }
         }
     }
